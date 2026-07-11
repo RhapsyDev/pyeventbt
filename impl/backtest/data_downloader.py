@@ -20,9 +20,10 @@ TODOS los timestamps se almacenan en UTC.
 
 import os
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 
+import polars as pl
 import dukascopy_python as duka
 from dukascopy_python.instruments import (
     INSTRUMENT_FX_MAJORS_EUR_USD,
@@ -235,7 +236,14 @@ def _download_dukascopy(
     end_date: datetime,
     output_path: str,
 ) -> None:
-    """Descarga OHLC M1 desde Dukascopy y guarda en output_path."""
+    """
+    Descarga ticks desde Dukascopy, re-muestrea a OHLC de 1 segundo con Polars
+    y guarda en output_path con el formato exacto que espera PyEventBT:
+
+        YYYY.MM.DD,HH:MM:SS,O,H,L,C,V,V,0
+
+    Los gaps (segundos sin ticks) se rellenan con forward-fill del último close.
+    """
     clean = _normalize_symbol(symbol)
     instrument = get_dukascopy_instrument(symbol)
 
@@ -244,12 +252,12 @@ def _download_dukascopy(
     if end_date.tzinfo is None:
         end_date = end_date.replace(tzinfo=timezone.utc)
 
-    print(f"[DATA] Descargando {clean} M1 desde {start_date.date()} hasta {end_date.date()} (vía Dukascopy)...")
+    print(f"[DATA] Descargando {clean} ticks desde {start_date.date()} hasta {end_date.date()} (vía Dukascopy)...")
 
     try:
         df = duka.fetch(
             instrument=instrument,
-            interval=duka.INTERVAL_MIN_1,
+            interval=duka.INTERVAL_TICK,
             offer_side=duka.OFFER_SIDE_BID,
             start=start_date,
             end=end_date,
@@ -263,46 +271,92 @@ def _download_dukascopy(
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    sample = float(df.iloc[0].get("open", 0))
-    fmt = _price_format(sample)
+    # ── Convertir a Polars ──────────────────────────────────────────────
+    ticks = pl.from_pandas(df.reset_index()).with_columns(
+        pl.col("timestamp").cast(pl.Datetime),
+    )
 
-    # Escalar volumen Dukascopy (en lots decimales) a entero significativo
-    # Ej: XAUUSD 0.04462 lotes -> 4462 (x100000)
-    #     BTCUSD 0.000344 lotes -> 3440 (x10000000)
+    # ── Resample a 1 segundo ────────────────────────────────────────────
+    # Escalar volumen: Dukascopy da bidVolume en lots decimales (ej. 0.00012)
+    # Lo multiplicamos por 1e8 para obtener enteros significativos
+    _sample_vol = float(ticks.select(pl.col("bidVolume").first()).item() or 0)
     import math
-    _sample_vol = float(df.iloc[0].get("volume", 0))
     if _sample_vol > 0:
         _digits = max(0, 4 - int(math.log10(_sample_vol)))
         _vol_scale = 10 ** _digits
     else:
         _vol_scale = 1
 
-    lines = 0
+    ohlc_1s = ticks.group_by_dynamic(
+        index_column="timestamp",
+        every="1s",
+        closed="left",
+        include_boundaries=False,
+    ).agg(
+        pl.col("bidPrice").first().alias("open"),
+        pl.col("bidPrice").max().alias("high"),
+        pl.col("bidPrice").min().alias("low"),
+        pl.col("bidPrice").last().alias("close"),
+        (pl.col("bidVolume").sum() * _vol_scale).cast(pl.Int64).alias("volume"),
+        pl.len().alias("tick_count"),
+    )
+
+    # ── Rellenar gaps ───────────────────────────────────────────────────
+    start_ts = start_date.replace(microsecond=0)
+    end_ts = end_date.replace(microsecond=0)
+    n_seconds = int((end_ts - start_ts).total_seconds())
+
+    full_range = pl.DataFrame({
+        "timestamp": [
+            start_ts + timedelta(seconds=s)
+            for s in range(n_seconds)
+        ],
+    }).with_columns(pl.col("timestamp").cast(pl.Datetime))
+
+    ohlc_full = full_range.join(ohlc_1s, on="timestamp", how="left").sort("timestamp")
+
+    # Forward-fill OHLC desde el primer tick conocido
+    ohlc_full = ohlc_full.with_columns(
+        pl.col("open", "high", "low", "close").forward_fill(),
+    )
+
+    # Rellenar filas antes del primer tick (no hay datos previos)
+    # Usamos el primer valor no-nulo como relleno hacia atrás
+    ohlc_full = ohlc_full.with_columns(
+        pl.col("open", "high", "low", "close").backward_fill(),
+    )
+
+    # Volumen = 0 donde no hubo ticks
+    ohlc_full = ohlc_full.with_columns(
+        pl.col("volume").fill_null(0),
+        pl.col("tick_count").fill_null(0),
+    )
+
+    # ── Formato de salida ───────────────────────────────────────────────
+    sample_price = float(ticks.select(pl.col("bidPrice").median()).item())
+    fmt = _price_format(sample_price)
+
+    csv_lines = []
+    for row in ohlc_full.iter_rows(named=True):
+        ts = row["timestamp"]
+        if ts is None:
+            continue
+        o = fmt.format(row["open"] or 0.0)
+        h = fmt.format(row["high"] or 0.0)
+        l = fmt.format(row["low"] or 0.0)
+        c = fmt.format(row["close"] or 0.0)
+        v = int(row["volume"] or 0)
+        csv_lines.append(
+            f"{ts.strftime('%Y.%m.%d')},{ts.strftime('%H:%M:%S')},{o},{h},{l},{c},{v},{v},0"
+        )
+
     with open(output_path, "w", encoding="utf-8") as f:
-        for idx, row in df.iterrows():
-            ts = row.get("timestamp", idx)
-            if isinstance(ts, datetime):
-                pass
-            elif hasattr(idx, "to_pydatetime"):
-                ts = idx.to_pydatetime()
-            else:
-                ts = idx
+        f.write("\n".join(csv_lines))
+        f.write("\n")
 
-            if ts.tzinfo is not None:
-                ts = ts.astimezone(timezone.utc)
-
-            date_str = ts.strftime("%Y.%m.%d")
-            time_str = ts.strftime("%H:%M:%S")
-            o = fmt.format(float(row.get("open", 0)))
-            h = fmt.format(float(row.get("high", 0)))
-            l = fmt.format(float(row.get("low", 0)))
-            c = fmt.format(float(row.get("close", 0)))
-            vol = int(float(row.get("volume", 0)) * _vol_scale)
-            f.write(f"{date_str},{time_str},{o},{h},{l},{c},{vol},{vol},0\n")
-            lines += 1
-
+    n_rows = len(csv_lines)
     size_mb = os.path.getsize(output_path) / (1024 * 1024)
-    print(f"[DATA] OK: {output_path} ({lines:,} filas, {size_mb:.1f} MB) - UTC")
+    print(f"[DATA] OK: {output_path} ({n_rows:,} filas, {size_mb:.1f} MB) - UTC (1s OHLC desde ticks)")
 
 
 # =============================================================================
@@ -317,9 +371,10 @@ def ensure_backtest_data(
     force: bool = False,
 ) -> str:
     """
-    Asegura que existan datos OHLC M1 para el símbolo y rango solicitados.
+    Asegura que existan datos OHLC de 1 segundo para el símbolo solicitado.
 
-    Descarga y guarda directamente como ``{csv_dir}/{symbol}.csv``.
+    Descarga ticks desde Dukascopy, los re-muestrea a OHLC de 1 segundo
+    usando Polars, y guarda como ``{csv_dir}/{symbol}.csv``.
     Si ya existe y ``force=False``, lo omite.
 
     Parameters
@@ -349,7 +404,7 @@ def ensure_backtest_data(
     csv_path = os.path.join(csv_dir, f"{clean}.csv")
 
     if os.path.exists(csv_path) and not force:
-        print(f"[DATA] Ya existe: {csv_path}")
+        print(f"[DATA] Ya existe (1s): {csv_path}")
         return os.path.abspath(csv_path)
 
     _download_dukascopy(symbol, start_date, end_date, csv_path)

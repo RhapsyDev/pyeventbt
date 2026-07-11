@@ -42,19 +42,11 @@ class StopLossCalculator(ABC):
         """
 
 
-# =============================================================================
-# SL_OppositeRange — SL en el extremo opuesto del rango ORB
-# =============================================================================
-
 class SL_OppositeRange(StopLossCalculator):
     """
     Coloca el Stop Loss en el extremo opuesto del rango ORB:
-      - BUY:  SL = ORB Low  (el precio no debería volver a caer dentro del rango)
-      - SELL: SL = ORB High (el precio no debería volver a subir dentro del rango)
-
-    Es el método más conservador: maximiza la probabilidad de que el SL no sea
-    tocado por ruido dentro del rango, pero implica una distancia SL mayor
-    y por lo tanto un R más amplio.
+      - BUY:  SL = ORB Low
+      - SELL: SL = ORB High
     """
 
     name = "OPPOSITE_RANGE"
@@ -74,21 +66,27 @@ class SL_OppositeRange(StopLossCalculator):
         return Decimal("0.0")
 
 
-# =============================================================================
-# SL_MidRange — SL al 50% del rango ORB
-# =============================================================================
-
-class SL_MidRange(StopLossCalculator):
+class SL_CandleATR(StopLossCalculator):
     """
-    Coloca el Stop Loss en el punto medio del rango ORB.
+    Coloca el Stop Loss en función de la vela de ruptura y el ATR.
 
-    Lógica: si el precio ha roto el ORB con fuerza, no debería volver ni siquiera
-    al 50% del rango. Un SL más ajustado implica:
-      - Menor pérdida si la señal es falsa.
-      - Mayor número de stops prematuros en mercados ruidosos.
+    Lógica:
+      - BUY:  SL = Mínimo de la vela de breakout - (ATR_14 * 0.5)
+      - SELL: SL = Máximo de la vela de breakout + (ATR_14 * 0.5)
+
+    Requiere pasar en **kwargs:
+      - 'bar_low': Decimal — mínimo de la vela de breakout
+      - 'bar_high': Decimal — máximo de la vela de breakout
+      - 'volatility': Decimal — valor del ATR (calculado previamente)
+
+    Ventaja: SL dinámico que se adapta a la volatilidad del breakout,
+    evitando stops prematuros por ruido intrabarra (stop hunts).
     """
 
-    name = "MID_RANGE"
+    name = "CANDLE_ATR"
+
+    def __init__(self, atr_multiplier: float = 0.5):
+        self.atr_mult = Decimal(str(atr_multiplier))
 
     def calculate_sl(
         self,
@@ -98,4 +96,14 @@ class SL_MidRange(StopLossCalculator):
         signal_type: SignalType,
         **kwargs,
     ) -> Decimal:
-        return (orb_high + orb_low) / Decimal("2")
+        atr = kwargs.get("volatility", Decimal("0"))
+        if atr <= Decimal("0"):
+            return orb_low if signal_type == SignalType.BUY else orb_high
+
+        if signal_type == SignalType.BUY:
+            bar_low = kwargs.get("bar_low", entry_price)
+            return bar_low - atr * self.atr_mult
+        elif signal_type == SignalType.SELL:
+            bar_high = kwargs.get("bar_high", entry_price)
+            return bar_high + atr * self.atr_mult
+        return Decimal("0.0")

@@ -67,5 +67,15 @@ class OrbSessionState:
         # --- Datos para FVG detection (FVG_RETEST) ---
         self.last_bar_high: Optional[Decimal] = None  # High de la última vela 1m (pre-breakout)
         self.last_bar_low: Optional[Decimal] = None   # Low de la última vela 1m (pre-breakout)
+        self.last_bar_close: Optional[Decimal] = None # Close de la última vela 1m (pre-breakout)
         self.fvg_high: Optional[Decimal] = None       # Borde superior del FVG
         self.fvg_low: Optional[Decimal] = None        # Borde inferior del FVG
+
+        # --- Datos para VolumeRetest ---
+        self.limit_order_active: bool = False         # ¿LIMIT order pendiente?
+        self.limit_order_ttl: int = 0                 # Velas restantes TTL
+        self.breakout_bar_volume: int = 0             # Tickvol de la vela breakout
+        self.breakout_bar_close: Optional[Decimal] = None  # Close de la vela breakout
+
+        # --- Flag de cierre EOD (evita disparar cierre múltiple en S1) ---
+        self.eod_closed: bool = False                 # ¿Ya se cerraron posiciones por EOD?

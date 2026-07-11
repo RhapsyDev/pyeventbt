@@ -13,14 +13,21 @@ Uso:
 
 import sys
 import os
+import json
 import argparse
 import logging
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
+import pandas as pd
 
 # Aseguramos que el import path incluya la raíz del proyecto
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 import MetaTrader5 as mt5
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+# /impl/strategies/orb_advanced/ -> subimos 2 niveles hasta /impl/ -> /impl/backtest/historical_data
+DATA_DIR = os.path.join(_SCRIPT_DIR, "..", "..", "backtest", "historical_data")
+RESULTS_DIR = os.path.join(_SCRIPT_DIR, "..", "..", "backtest", "results")
 
 from pyeventbt import (
     Strategy,
@@ -30,21 +37,22 @@ from pyeventbt import (
     Mt5PlatformConfig,
 )
 from pyeventbt.hooks.hook_service import Hooks
-from pyeventbt.portfolio_handler.core.entities.suggested_order import SuggestedOrder
 from pyeventbt.strategy.core.account_currencies import AccountCurrencies
-from pyeventbt.events.events import SignalType
 from pyeventbt.utils.utils import TerminalColors
 
 # Imports del package orb_advanced
 from impl.strategies.orb_advanced import config
 from impl.strategies.orb_advanced.patches import (
+    apply_s1_patch,
     apply_symbol_info_patch,
     apply_commission_patch,
     apply_live_patches,
+    apply_close_partial_patch,
 )
-from impl.strategies.orb_advanced.sl_calculators import SL_OppositeRange, SL_MidRange
-from impl.strategies.orb_advanced.tp_calculators import TP_Fixed, TP_Trailing
-from impl.strategies.orb_advanced.entry_calculators import Entry_Breakout, Entry_RetestORB, Entry_Breakout_Confirmed, Entry_FVG_Retest
+from impl.strategies._shared.risk_manager import RiskManager
+from impl.strategies.orb_advanced.sl_calculators import SL_OppositeRange, SL_CandleATR
+from impl.strategies.orb_advanced.tp_calculators import TP_Fixed, TP_Trailing, TP_Asymmetric
+from impl.strategies.orb_advanced.entry_calculators import Entry_Breakout, Entry_RetestORB, Entry_Breakout_Confirmed, Entry_FVG_Retest, Entry_VolumeRetest
 from impl.strategies.orb_advanced.state_manager import ORBStateManager
 from impl.strategies.orb_advanced.strategy import ORBAdvancedStrategy
 from impl.strategies.orb_advanced.hooks import make_on_fill_hook, make_on_end_hook
@@ -98,7 +106,70 @@ def parse_args():
                         help="Enable verbose debug logging.")
     parser.add_argument("--force-download", action="store_true",
                         help="Force re-download of historical data even if CSV exists.")
+    parser.add_argument("--trailing-atr", type=float,
+                        help="ATR multiplier for trailing stop. Defaults to config.TRAILING_ATR_MULTIPLIER.")
+    parser.add_argument("--s1", action="store_true",
+                        help="Use 1-second breakout bars (requires S1 data). Overrides config.USE_S1.")
     return parser.parse_args()
+
+
+def _export_results(results) -> None:
+    """Extrae métricas del BacktestResults y las guarda como JSON."""
+    trades_df = results.trades
+    pnl_df = results.pnl
+
+    closed = trades_df[trades_df["DEAL"] == "OUT"] if "DEAL" in trades_df.columns else trades_df
+    n_trades = len(closed)
+    n_wins = len(closed[closed["GROSS_PROFIT"] > 0]) if n_trades else 0
+    n_losses = len(closed[closed["GROSS_PROFIT"] <= 0]) if n_trades else 0
+    gross_profit = float(closed[closed["GROSS_PROFIT"] > 0]["GROSS_PROFIT"].sum()) if n_wins else 0.0
+    gross_loss = float(closed[closed["GROSS_PROFIT"] <= 0]["GROSS_PROFIT"].sum()) if n_losses else 0.0
+    net_profit = float(closed["GROSS_PROFIT"].sum()) if n_trades else 0.0
+    # Fees: diferencia entre Gross PnL y el cambio real en balance
+    balances = pnl_df["BALANCE"]
+    actual_net = float(balances.iloc[-1]) - float(balances.iloc[0]) if len(balances) > 1 else 0.0
+    total_fees = round(net_profit - actual_net, 2) if n_trades else 0.0
+    net_with_fees = net_profit - total_fees
+
+    win_rate = (n_wins / n_trades * 100) if n_trades else 0.0
+    profit_factor = abs(gross_profit / gross_loss) if gross_loss != 0 else (gross_profit if gross_profit > 0 else 0.0)
+    expectancy = (net_profit / n_trades) if n_trades else 0.0
+
+    eq_series = pnl_df["EQUITY"]
+    peak = eq_series.expanding().max()
+    dd = (eq_series - peak) / peak
+    max_dd = float(dd.min()) if len(dd) else 0.0
+
+    days = int(pnl_df.index.normalize().nunique()) if hasattr(pnl_df.index, "normalize") else 0
+
+    metrics = {
+        "days":       days,
+        "trades":     n_trades,
+        "tp_count":   n_wins,
+        "sl_count":   n_losses,
+        "winrate":    round(win_rate, 1),
+        "net":        round(net_with_fees, 2),
+        "gross":      round(net_profit, 2),
+        "fees":       round(total_fees, 2),
+        "profit_factor": round(profit_factor, 2),
+        "expectancy":   round(expectancy, 2),
+        "max_dd_pct":  round(max_dd * 100, 2),
+        "wide_sl":   0,
+        "expired":   0,
+    }
+
+    label = f"{','.join(config.STRATEGY_SYMBOLS)}_{config.ENTRY_METHOD.value}_{config.SL_METHOD.value}_{config.TP_METHOD.value}"
+    if config.TP_METHOD == config.TPMethod.FIXED:
+        label += f"_{config.RR_RATIO}R"
+    elif config.TP_METHOD == config.TPMethod.TRAILING:
+        label += f"_{config.TRAILING_ATR_MULTIPLIER}xATR"
+    elif config.TP_METHOD == config.TPMethod.ASYMMETRIC:
+        label += f"_{config.ASYMMETRIC_PARTIAL_R}R_TRAIL{config.ASYMMETRIC_TRAIL_ATR}x"
+
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    path = os.path.join(RESULTS_DIR, f"{label}.json")
+    with open(path, "w") as f:
+        json.dump(metrics, f, indent=2)
 
 
 def main():
@@ -115,10 +186,15 @@ def main():
         config.TP_METHOD = config.TPMethod(args.tp)
     if args.rr is not None:
         config.RR_RATIO = args.rr
+    if args.trailing_atr is not None:
+        config.TRAILING_ATR_MULTIPLIER = args.trailing_atr
     if args.symbols:
         config.SYMBOLS = [s.strip() for s in args.symbols.split(",") if s.strip()]
 
     # Parsear fechas si vienen por CLI
+    if args.s1:
+        config.USE_S1 = True
+
     if args.start_date:
         from datetime import datetime
         dt = datetime.strptime(args.start_date, "%Y-%m-%d")
@@ -141,7 +217,11 @@ def main():
     logger = setup_logger(config.VERBOSE_MODE or args.verbose)
     state = ORBStateManager()
 
-    tp_label = f"{config.TP_METHOD.value}_{config.RR_RATIO}R" if config.TP_METHOD == config.TPMethod.FIXED else config.TP_METHOD.value
+    tp_label = f"{config.TP_METHOD.value}"
+    if config.TP_METHOD == config.TPMethod.FIXED:
+        tp_label = f"FIXED_{config.RR_RATIO}R"
+    elif config.TP_METHOD == config.TPMethod.TRAILING:
+        tp_label = f"TRAILING_{config.TRAILING_ATR_MULTIPLIER}xATR"
     logger.info(f"[SYS] [---] [---]: {config.MODE} mode activated | ENTRY={config.ENTRY_METHOD.value} SL={config.SL_METHOD.value} TP={tp_label}")
     logger.info(f"[SYS] [---] [---]: Strategy symbols: {config.STRATEGY_SYMBOLS}")
 
@@ -154,30 +234,53 @@ def main():
         entry_calc = Entry_Breakout_Confirmed()
     elif config.ENTRY_METHOD == config.EntryMethod.FVG_RETEST:
         entry_calc = Entry_FVG_Retest(fvg_min_points=config.FVG_MIN_POINTS)
+    elif config.ENTRY_METHOD == config.EntryMethod.VOLUME_RETEST:
+        entry_calc = Entry_VolumeRetest(
+            volume_sma_period=config.VOLUME_SMA_PERIOD,
+            volume_multiplier=config.VOLUME_MULTIPLIER,
+            ttl_bars=config.VOLUME_TTL_BARS,
+        )
     else:
         entry_calc = Entry_RetestORB()
 
     if config.SL_METHOD == config.SLMethod.OPPOSITE_RANGE:
         sl_calc = SL_OppositeRange()
+    elif config.SL_METHOD == config.SLMethod.CANDLE_ATR:
+        sl_calc = SL_CandleATR(atr_multiplier=0.5)
     else:
-        sl_calc = SL_MidRange()
+        sl_calc = SL_OppositeRange()
 
     if config.TP_METHOD == config.TPMethod.FIXED:
         tp_calc = TP_Fixed(rr=config.RR_RATIO)
+    elif config.TP_METHOD == config.TPMethod.ASYMMETRIC:
+        tp_calc = TP_Asymmetric(
+            partial_r=config.ASYMMETRIC_PARTIAL_R,
+            partial_pct=config.ASYMMETRIC_PARTIAL_PCT,
+            trail_atr=config.ASYMMETRIC_TRAIL_ATR,
+            be_r=config.ASYMMETRIC_BE_R,
+            be_additional=config.BREAKEVEN_ADDITIONAL_POINTS,
+            digits=config.DIGITS,
+        )
     else:
         tp_calc = TP_Trailing(
             atr_multiplier=config.TRAILING_ATR_MULTIPLIER,
             be_r=config.TRAILING_BE_R,
-            activate_r=config.TRAILING_ACTIVATE_R
+            activate_r=config.TRAILING_ACTIVATE_R,
+            be_additional=config.BREAKEVEN_ADDITIONAL_POINTS,
+            digits=config.DIGITS,
         )
 
     # =========================================================================
     # Configuración de Patches (Monkey-patching al framework)
     # =========================================================================
+    if config.USE_S1:
+        apply_s1_patch()
+    
     if config.MODE == "BACKTEST":
         apply_symbol_info_patch()
     
     apply_commission_patch(config.BROKER)
+    apply_close_partial_patch()
     
     if config.MODE == "LIVE":
         apply_live_patches(state)
@@ -211,15 +314,21 @@ def main():
         verbose_mode=(config.VERBOSE_MODE or args.verbose),
         utc_offset_hours=config.UTC_OFFSET_HOURS,
         is_backtest=(config.MODE == "BACKTEST"),
+        ny_close_hour=config.NY_CLOSE_HOUR if config.MODE == "BACKTEST" else config.NY_CLOSE_HOUR,
+        s1_resolution_active=config.USE_S1,
     )
 
     # Custom signal engine (wrapper)
     def _signal_engine(event, modules):
         return orb_strat.process_bar_event(event, modules)
 
+    _tf_list = [config.ORB_BASE_TIMEFRAME, config.BREAKOUT_TIMEFRAME]
+    if config.USE_S1:
+        from pyeventbt.strategy.core.strategy_timeframes import StrategyTimeframes
+        _tf_list.insert(0, StrategyTimeframes.S1)  # S1 va primero (base)
     s.custom_signal_engine(
         strategy_id=config.STRATEGY_ID,
-        strategy_timeframes=[config.ORB_BASE_TIMEFRAME, config.BREAKOUT_TIMEFRAME]
+        strategy_timeframes=_tf_list
     )(_signal_engine)
 
     # =========================================================================
@@ -232,76 +341,14 @@ def main():
     s.configure_predefined_sizing_engine(sizing_config)
     s.configure_predefined_risk_engine(risk_config)
 
-    @s.custom_risk_engine(strategy_id=config.STRATEGY_ID)
-    def _risk_engine(suggested_order: SuggestedOrder, modules: Modules) -> float:
-        vol = suggested_order.volume
-        sym = suggested_order.signal_event.symbol.rstrip("+")
-        entry = suggested_order.signal_event.order_price
-        sl = suggested_order.signal_event.sl
-        sig_type = suggested_order.signal_event.signal_type
-        ts = suggested_order.signal_event.time_generated
-        signal_session = state.current_session_for_signal.get(sym, state.current_session)
-
-        # ── Symbol info del broker/simulador (contract_size, volume_step) ─
-        sym_info = mt5.symbol_info(suggested_order.signal_event.symbol)
-        if sym_info:
-            vol_step = Decimal(str(sym_info.volume_step))
-            vol_min  = Decimal(str(sym_info.volume_min))
-            contract_size = Decimal(str(sym_info.trade_contract_size))
-        else:
-            vol_step = Decimal("0.01")
-            vol_min  = Decimal("0.01")
-            contract_size = Decimal("100")
-
-        # ── Session Risk Pool: riesgo dinámico por sesión ──────────────
-        pool = state.session_risk_pool.get(signal_session)
-        if pool and sym in pool["pending_symbols"]:
-            pending = len(pool["pending_symbols"])
-            dyn_risk_pct = pool["budget_pct"] / pending if pending > 0 else symbol_risk_pct
-            pool["pending_symbols"].discard(sym)
-            if vol > Decimal('0.0'):
-                scale = Decimal(str(dyn_risk_pct)) / Decimal(str(symbol_risk_pct))
-                vol = (vol * scale).quantize(vol_step, rounding=ROUND_DOWN)
-        else:
-            dyn_risk_pct = symbol_risk_pct
-
-        # ── Si el pool redujo vol por debajo del mínimo, verificar si cabe ─
-        if vol < vol_min:
-            dist = abs(entry - sl)
-            eq = modules.PORTFOLIO.get_account_equity()
-            risk_budget = eq * Decimal(str(dyn_risk_pct)) / Decimal('100')
-            # Riesgo en USD para 1 lote = SL_dist × contract_size
-            risk_per_lot = dist * contract_size
-            max_vol = (risk_budget / risk_per_lot / vol_step).quantize(
-                Decimal("1"), rounding=ROUND_DOWN
-            ) * vol_step if risk_per_lot > 0 else Decimal('0')
-
-            if max_vol >= vol_min:
-                vol = max_vol
-            else:
-                state.skipped["wide_sl"][sym] = state.skipped["wide_sl"].get(sym, 0) + 1
-                label = "BUY" if sig_type == SignalType.BUY else "SELL"
-                needed = risk_per_lot * vol_min
-                logger.info(
-                    f"{TerminalColors.WARNING}[{signal_session}] "
-                    f"[{ts.strftime('%Y-%m-%d %H:%M:%S')}] [{sym}]: "
-                    f"{label} trade @{entry:.2f} SL @{sl:.2f} skipped: "
-                    f"risk ${float(needed):.2f} > budget ${float(risk_budget):.2f} "
-                    f"(SL={float(dist):.2f} pts × {float(contract_size):.0f} csize)"
-                    f"{TerminalColors.ENDC}"
-                )
-                return 0.0
-
-        if pool and vol >= vol_min:
-            pool["budget_pct"] -= dyn_risk_pct
-        bal = modules.PORTFOLIO.get_account_balance()
-        eq = modules.PORTFOLIO.get_account_equity()
-        logger.info(
-            f"[{signal_session}] [{ts.strftime('%Y-%m-%d %H:%M:%S')}] [{sym}]: "
-            f"Account: Balance ${float(bal):.2f} | Equity ${float(eq):.2f} | Volume {float(vol):.2f} lot | "
-            f"Risk {dyn_risk_pct:.4f}% of session pool"
-        )
-        return float(vol)
+    risk_mgr = RiskManager(
+        state=state,
+        symbol_risk_pct=symbol_risk_pct,
+        strategy_symbols=config.STRATEGY_SYMBOLS,
+        mt5_module=mt5,
+        logger=logger,
+    )
+    s.custom_risk_engine(strategy_id=config.STRATEGY_ID)(risk_mgr)
 
     # =========================================================================
     # Hooks
@@ -330,21 +377,26 @@ def main():
                 symbols=config.STRATEGY_SYMBOLS,
                 start_date=config.DATA_FROM,
                 end_date=config.DATA_TO,
-                csv_dir="backtest/historical_data",
+                csv_dir=DATA_DIR,
                 force=True,
             )
 
-        s.backtest(
+        results = s.backtest(
             strategy_id=config.STRATEGY_ID,
             initial_capital=config.STARTING_CAPITAL,
             symbols_to_trade=config.STRATEGY_SYMBOLS,
-            csv_dir="backtest/historical_data",
+            csv_dir=DATA_DIR,
             backtest_name=f"{config.STRATEGY_ID}_{config.ENTRY_METHOD.value}_{config.SL_METHOD.value}_{config.TP_METHOD.value}",
             start_date=config.BT_FROM,
             end_date=config.BT_TO,
             export_backtest_parquet=False,
-            account_currency=AccountCurrencies.USD
+            account_currency=AccountCurrencies.USD,
+            symbols_info_override={
+                "*": {"margin_initial": 0.002},  # 1:500 leverage
+            },
         )
+
+        _export_results(results)
 
     elif config.MODE == "LIVE":
         mt5_config = Mt5PlatformConfig(

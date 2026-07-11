@@ -13,33 +13,20 @@ custom_signal_engine. Se llama en cada BarEvent de cualquier timeframe
 registrado en la estrategia.
 """
 
-import re
 from datetime import datetime, time, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from typing import Dict, Any, List, Optional
 
 from pyeventbt import BarEvent, SignalEvent, Modules, StrategyTimeframes
 from pyeventbt.events.events import OrderType, SignalType
-from pyeventbt.utils.utils import TerminalColors
+from pyeventbt.utils.utils import TerminalColors, colorize
 
+from impl.strategies._shared.helpers import clean_symbol, fmt_time, log_prefix, timeframe_to_minutes
 from impl.strategies.orb_advanced.session_state import OrbSessionState
 from impl.strategies.orb_advanced.state_manager import ORBStateManager
 from impl.strategies.orb_advanced.sl_calculators import StopLossCalculator
-from impl.strategies.orb_advanced.tp_calculators import TakeProfitCalculator, TP_Trailing
+from impl.strategies.orb_advanced.tp_calculators import TakeProfitCalculator, TP_Trailing, TP_Asymmetric
 from impl.strategies.orb_advanced.entry_calculators import EntryCalculator
-
-
-def _clean_symbol(s: str) -> str:
-    """Elimina el sufijo '+' de los símbolos MT5 swap-free."""
-    return s.rstrip("+")
-
-
-def _fmt_time(ts: datetime) -> str:
-    return ts.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def log_prefix(session: str, ts: datetime, symbol: str) -> str:
-    return f"[{session}] [{_fmt_time(ts)}] [{symbol}]:"
 
 
 class ORBAdvancedStrategy:
@@ -81,11 +68,14 @@ class ORBAdvancedStrategy:
         verbose_mode: bool = False,
         utc_offset_hours: int = 3,
         is_backtest: bool = True,
+        ny_close_hour: Optional[time] = None,
+        s1_resolution_active: bool = False,
     ):
         self.strategy_id       = strategy_id
         self.symbols           = symbols
         self.orb_base_timeframe  = orb_base_timeframe
         self.breakout_timeframe  = breakout_timeframe
+        self._s1_resolution_active = s1_resolution_active
         self.entry_calculator  = entry_calculator
         self.sl_calculator     = sl_calculator
         self.tp_calculator     = tp_calculator
@@ -96,6 +86,7 @@ class ORBAdvancedStrategy:
         self.verbose_mode      = verbose_mode
         self._utc_offset       = timedelta(hours=utc_offset_hours)
         self._is_backtest      = is_backtest
+        self._ny_close_hour    = ny_close_hour
 
         # BACKTEST: session config in broker time → convert to UTC
         # LIVE: keep as-is (MT5 timestamps already in broker time)
@@ -137,15 +128,7 @@ class ORBAdvancedStrategy:
 
     @staticmethod
     def _timeframe_to_minutes(tf) -> int:
-        s = tf.value if hasattr(tf, "value") else str(tf)
-        m = re.match(r"(\d+)\s*(min|hour|day|week)", s)
-        if not m:
-            return 5
-        val, unit = int(m.group(1)), m.group(2)
-        if unit == "hour":  return val * 60
-        if unit == "day":   return val * 1440
-        if unit == "week":  return val * 10080
-        return val
+        return timeframe_to_minutes(tf)
 
     def _get_current_price(
         self, symbol: str, modules: Modules, signal_type: SignalType
@@ -173,7 +156,7 @@ class ORBAdvancedStrategy:
     def _reset_daily_state(self, current_date: datetime) -> bool:
         """Detecta cambio de día y reinicia el estado de todas las sesiones."""
         if not self.last_eod_check_date or self.last_eod_check_date.date() < current_date.date():
-            self._log(f"[SYS] [{_fmt_time(current_date)}] [---]: New day {current_date.date()}")
+            self._log(f"[SYS] [{fmt_time(current_date)}] [---]: New day {current_date.date()}")
             for sym in self.symbols:
                 for sn in self.sessions_config:
                     self.strategy_state[sym][sn] = OrbSessionState()
@@ -186,21 +169,44 @@ class ORBAdvancedStrategy:
         return False
 
     def _close_eod_positions(self, current_datetime: datetime, modules: Modules):
-        """Cierra todas las posiciones abiertas al llegar la hora EOD."""
+        """Cierra posiciones al llegar la hora EOD (una vez por sesión)."""
         if current_datetime.time() < self.session_end_hour:
             return
-        if (self.last_eod_check_date and
-                self.last_eod_check_date.date() == current_datetime.date() and
-                self.last_eod_check_date.time() >= self.session_end_hour):
-            return  # Ya se procesó hoy
         for sym in self.symbols:
-            positions = modules.PORTFOLIO.get_number_of_strategy_open_positions_by_symbol(sym)
-            total = positions.get("TOTAL", 0)
-            if total > 0:
-                self._log(f"[EOD] [{_fmt_time(current_datetime)}] [{sym}]: Closing {total} position(s)")
-                modules.EXECUTION_ENGINE.close_strategy_short_positions_by_symbol(sym)
-                modules.EXECUTION_ENGINE.close_strategy_long_positions_by_symbol(sym)
-        self.last_eod_check_date = current_datetime
+            for sn in self.sessions_config:
+                session_state = self.strategy_state[sym][sn]
+                if session_state.eod_closed:
+                    continue
+                positions = modules.PORTFOLIO.get_number_of_strategy_open_positions_by_symbol(sym)
+                total = positions.get("TOTAL", 0)
+                if total > 0:
+                    self._log(f"[EOD] [{fmt_time(current_datetime)}] [{sym}]: Closing {total} position(s)")
+                    modules.EXECUTION_ENGINE.close_strategy_short_positions_by_symbol(sym)
+                    modules.EXECUTION_ENGINE.close_strategy_long_positions_by_symbol(sym)
+                session_state.eod_closed = True
+
+    def _close_ny_positions(self, current_datetime: datetime, modules: Modules):
+        """
+        Cierra posiciones al alcanzar las 15:00 NY (hora Nueva York).
+        Usa session_state.eod_closed para dispararse una sola vez por símbolo/sesión.
+        """
+        if self._ny_close_hour is None:
+            return
+        if current_datetime.time() < self._ny_close_hour:
+            return
+        for sym in self.symbols:
+            for sn in self.sessions_config:
+                session_state = self.strategy_state[sym][sn]
+                if session_state.eod_closed:
+                    continue
+                positions = modules.PORTFOLIO.get_number_of_strategy_open_positions_by_symbol(sym)
+                total = positions.get("TOTAL", 0)
+                if total > 0:
+                    self._log(f"[NY_CLOSE] [{fmt_time(current_datetime)}] [{sym}]: "
+                              f"NY 15:00 close — {total} position(s)")
+                    modules.EXECUTION_ENGINE.close_strategy_short_positions_by_symbol(sym)
+                    modules.EXECUTION_ENGINE.close_strategy_long_positions_by_symbol(sym)
+                session_state.eod_closed = True
 
     # ─────────────────────────────────────────────────────────────────────────
     # Trailing stop (solo activo si tp_calculator es TP_Trailing)
@@ -208,7 +214,7 @@ class ORBAdvancedStrategy:
 
     def _check_trailing_stops(self, current_datetime: datetime, modules: Modules, event: BarEvent):
         """Evalúa el trailing stop en cada barra para todas las posiciones activas."""
-        if not isinstance(self.tp_calculator, TP_Trailing):
+        if not isinstance(self.tp_calculator, (TP_Trailing, TP_Asymmetric)):
             return
 
         divisor   = Decimal(10 ** event.data.digits)
@@ -221,18 +227,80 @@ class ORBAdvancedStrategy:
             if trail is None or not trail.get("active"):
                 continue
 
+            # Solo evaluar trailing si la posición está realmente abierta
+            positions = modules.PORTFOLIO.get_positions(symbol=sym)
+            if not positions:
+                continue
+
+            session_name = self.state.current_session_for_signal.get(sym, "")
+
+            was_partial_hit = trail.get("partial_hit", False)
             result = self.tp_calculator.check_and_update_trail(trail, bar_high, bar_low, bar_close)
             if result == "CLOSE":
-                direction = trail["direction"]
-                level     = trail["trail_level"]
-                self._log(
-                    f"[TRAIL] [{_fmt_time(current_datetime)}] [{sym}]: "
-                    f"Trailing SL hit @ {level:.2f} — closing position"
-                )
-                if direction == SignalType.BUY:
-                    modules.EXECUTION_ENGINE.close_strategy_long_positions_by_symbol(sym)
-                else:
-                    modules.EXECUTION_ENGINE.close_strategy_short_positions_by_symbol(sym)
+                level = trail["trail_level"]
+                self.logger.info(colorize(
+                    f"[{session_name}] [{fmt_time(current_datetime)}] [{sym}] [1S] "
+                    f"TRAIL CLOSE: SL hit @ {level:.2f} — close handled by execution engine",
+                    TerminalColors.OKCYAN,
+                ))
+            elif isinstance(result, tuple) and result[0] == "UPDATE_SL":
+                _, action, old_sl, new_sl = result
+                entry_price = trail["entry"]
+                pts = abs(new_sl - old_sl)
+                risk_dist = abs(entry_price - trail["initial_sl"])
+                locked_pct = float(abs(new_sl - entry_price) / risk_dist * 100) if risk_dist > 0 else 0.0
+
+                # Aplicar el nuevo SL a la posición abierta vía el framework
+                positions = modules.PORTFOLIO.get_positions(symbol=sym)
+                if positions:
+                    ticket = positions[0].ticket
+                    modules.EXECUTION_ENGINE.update_position_sl_tp(
+                        position_ticket=ticket,
+                        new_sl=float(new_sl),
+                        new_tp=0.0,
+                    )
+
+                # Log / Cierre parcial (TP_Asymmetric)
+                if trail.get("partial_hit") and not was_partial_hit:
+                    partial_target = trail.get("partial_target", Decimal("0"))
+                    partial_pts = float(abs(partial_target - entry_price))
+                    partial_r_pct = float(partial_pts / float(risk_dist) * 100) if float(risk_dist) > 0 else 0
+
+                    # Cerrar % parcial de la posición (ej: 50%)
+                    if isinstance(self.tp_calculator, TP_Asymmetric):
+                        positions = modules.PORTFOLIO.get_positions(symbol=sym)
+                        if positions:
+                            pos = positions[0]
+                            pct = self.tp_calculator.partial_pct
+                            partial_vol = (pos.volume * pct).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+                            modules.EXECUTION_ENGINE.close_position(pos.ticket, partial_volume=partial_vol)
+                            remaining = pos.volume - partial_vol
+                            pct_display = int(float(pct) * 100)
+                            self.logger.info(colorize(
+                                f"[{session_name}] [{fmt_time(current_datetime)}] [{sym}] [1S] "
+                                f"PARTIAL: TP hit @ {partial_target:.2f} | "
+                                f"+{partial_pts:.2f} pts (+{partial_r_pct:.1f}%R) | "
+                                f"Closed {float(partial_vol):.2f} lot ({pct_display}%) | "
+                                f"{float(remaining):.2f} lot trailing | "
+                                f"BE activated",
+                                TerminalColors.OKCYAN,
+                            ))
+                    else:
+                        self.logger.info(colorize(
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{sym}] [1S] "
+                            f"PARTIAL: TP hit @ {partial_target:.2f} | "
+                            f"+{partial_pts:.2f} pts (+{partial_r_pct:.1f}%R) | "
+                            f"BE + Trailing activated",
+                            TerminalColors.OKCYAN,
+                        ))
+
+                self.logger.info(colorize(
+                    f"[{session_name}] [{fmt_time(current_datetime)}] [{sym}] [1S] "
+                    f"{action}: SL moved +{float(pts):.2f} pts | "
+                    f"From: {old_sl:.2f} -> To: {new_sl:.2f} | "
+                    f"Locked Profit: {locked_pct:.2f}%",
+                    TerminalColors.OKCYAN,
+                ))
 
     # ─────────────────────────────────────────────────────────────────────────
     # Método principal: process_bar_event
@@ -246,7 +314,7 @@ class ORBAdvancedStrategy:
         Retorna una lista de SignalEvent (puede estar vacía).
         """
         signal_events: List[SignalEvent] = []
-        symbol           = _clean_symbol(event.symbol)
+        symbol           = clean_symbol(event.symbol)
         current_datetime = event.datetime
 
         # ── Gestión de día ──────────────────────────────────────────────────
@@ -257,12 +325,63 @@ class ORBAdvancedStrategy:
         if self.last_eod_check_date and current_datetime.date() < self.last_eod_check_date.date():
             return []
 
-        self._close_eod_positions(current_datetime, modules)
-        self._check_trailing_stops(current_datetime, modules, event)
+        # Identificar si es una barra S1 (extra, no base ni breakout)
+        is_s1_bar = event.timeframe not in [self.orb_base_timeframe, self.breakout_timeframe]
 
-        # Solo procesar los timeframes registrados
-        if event.timeframe not in [self.orb_base_timeframe, self.breakout_timeframe]:
-            return []
+        self._close_eod_positions(current_datetime, modules)
+        self._close_ny_positions(current_datetime, modules)
+        # Con S1 activo, trailing solo se evalúa en barras S1 (evita duplicados / OHLC agregada engañosa)
+        if not is_s1_bar and self._s1_resolution_active:
+            pass
+        else:
+            self._check_trailing_stops(current_datetime, modules, event)
+
+        # Las barras S1 solo se procesan para trailing (ya ejecutado arriba)
+        # y para retest (evalúa en cada segundo si el precio toca el borde)
+        if is_s1_bar:
+            for session_name in self.sessions_config:
+                if not self.sessions_config[session_name]["enabled"]:
+                    continue
+                session_state = self.strategy_state[symbol][session_name]
+                if session_state.retest_mode and not session_state.breakout_attempted:
+                    divisor = Decimal(10 ** event.data.digits)
+                    bar_low  = Decimal(str(event.data.low))  / divisor
+                    bar_high = Decimal(str(event.data.high)) / divisor
+                    bar_close = Decimal(str(event.data.close)) / divisor
+
+                    self.logger.debug(colorize(
+                        f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}] [1S] "
+                        f"DEBUG: O={Decimal(str(event.data.open))/divisor:.2f} "
+                        f"H={bar_high:.2f} L={bar_low:.2f} C={bar_close:.2f} | "
+                        f"Boundary={session_state.retest_boundary:.2f} | "
+                        f"Evaluando retest...",
+                        TerminalColors.OKBLUE,
+                    ))
+
+                    retest_result = self.entry_calculator.on_bar(event, session_state)
+                    if retest_result is not None:
+                        entry_price, signal_type = retest_result
+                        session_state.breakout_attempted = True
+                        session_state.retest_mode        = False
+
+                        self.logger.info(colorize(
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}] [1S] "
+                            f"RETEST: Entry={entry_price:.2f} | "
+                            f"Direction={signal_type.name}",
+                            TerminalColors.OKBLUE,
+                        ))
+
+                        order_type = OrderType.LIMIT  # Todos los modos retest usan LIMIT
+
+                        se = self._build_signal(
+                            event, session_state, signal_type, session_name,
+                            bar_high, bar_low, modules, current_datetime,
+                            entry_override=entry_price,
+                            order_type=order_type,
+                        )
+                        if se:
+                            signal_events.append(se)
+            return signal_events
 
         # ── Loop de sesiones ────────────────────────────────────────────────
         for session_name, session_conf in self.sessions_config.items():
@@ -297,7 +416,7 @@ class ORBAdvancedStrategy:
                 if not session_state.market_closed_logged:
                     self._log(
                         f"{TerminalColors.WARNING}"
-                        f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                        f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                         f"Market is closed{TerminalColors.ENDC}"
                     )
                     session_state.market_closed_logged = True
@@ -309,7 +428,7 @@ class ORBAdvancedStrategy:
                 if not session_state.session_open_logged:
                     self._log(
                         f"{TerminalColors.WARNING}"
-                        f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                        f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                         f"Holiday — {session_name} session skipped{TerminalColors.ENDC}"
                     )
                     session_state.session_open_logged = True
@@ -323,7 +442,7 @@ class ORBAdvancedStrategy:
                 if current_time < session_start:
                     if not session_state.waiting_logged:
                         self._log(
-                            f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                             f"Waiting for {session_name} at {session_start.strftime('%H:%M')} UTC..."
                         )
                         session_state.waiting_logged = True
@@ -343,7 +462,7 @@ class ORBAdvancedStrategy:
                                 "pending_symbols": set(self.symbols),
                             }
                         self._log(
-                            f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                             f"{session_name} SESSION OPEN NOW!"
                         )
                         session_state.session_open_logged = True
@@ -358,13 +477,13 @@ class ORBAdvancedStrategy:
                         session_state.orb_window_start = current_datetime
                         session_state.orb_accumulating = True
                         self._log(
-                            f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                             f"Forming {orb_minutes}m ORB range..."
                         )
                 else:
                     if not session_state.waiting_logged:
                         self._log(
-                            f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                             f"Session start missed — first bar at {current_time.strftime('%H:%M')} "
                             f"is past ORB window ({session_start.strftime('%H:%M')}–{window_end.strftime('%H:%M')})"
                         )
@@ -396,7 +515,7 @@ class ORBAdvancedStrategy:
                 session_state.orb_accumulating = False
                 session_state.orb_formed = True
                 self._log(
-                    f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                    f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                     f"{orb_minutes}m ORB formed | "
                     f"High={session_state.orb_high:.2f}  Low={session_state.orb_low:.2f} | "
                     f"Waiting for breakout..."
@@ -414,7 +533,7 @@ class ORBAdvancedStrategy:
                 if session_state.session_start_time and elapsed > max_wait:
                     if session_state.retest_mode:
                         self._log(
-                            f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                             f"Retest timeout {elapsed} min | Session cancelled"
                         )
                         self.state.cancelled["timeout"][symbol] = (
@@ -422,7 +541,7 @@ class ORBAdvancedStrategy:
                         )
                     else:
                         self._log(
-                            f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                             f"Timeout {elapsed} min | Session cancelled"
                         )
                         self.state.cancelled["expired"][symbol] = (
@@ -443,13 +562,13 @@ class ORBAdvancedStrategy:
                     if current_close > session_state.orb_high:
                         signal_type = SignalType.BUY
                         self._log(
-                            f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                             f"Breakout BUY | Close {current_close:.2f} > ORB High {session_state.orb_high:.2f}"
                         )
                     elif current_close < session_state.orb_low:
                         signal_type = SignalType.SELL
                         self._log(
-                            f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                            f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                             f"Breakout SELL | Close {current_close:.2f} < ORB Low {session_state.orb_low:.2f}"
                         )
 
@@ -460,7 +579,7 @@ class ORBAdvancedStrategy:
                         session_state.breakout_bar_tickvol = event.data.tickvol
                         session_state.breakout_bar_range   = bar_high - bar_low
 
-                        if self.entry_calculator.on_breakout(signal_type, event, session_state):
+                        if self.entry_calculator.on_breakout(signal_type, event, session_state, modules=modules):
                             # Entrada inmediata
                             se = self._build_signal(
                                 event, session_state, signal_type, session_name,
@@ -479,18 +598,18 @@ class ORBAdvancedStrategy:
                             )
                             if session_state.fvg_high is not None:
                                 self._log(
-                                    f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                                    f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                                     f"Waiting for FVG retest zone {session_state.fvg_low:.2f} - {session_state.fvg_high:.2f}..."
                                 )
                             else:
                                 self._log(
-                                    f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                                    f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                                     f"Waiting for retest at {session_state.retest_boundary:.2f}..."
                                 )
                         else:
                             # Filtros de confirmacion rechazaron la entrada
                             self._debug(
-                                f"[{session_name}] [{_fmt_time(current_datetime)}] [{symbol}]: "
+                                f"[{session_name}] [{fmt_time(current_datetime)}] [{symbol}]: "
                                 f"Breakout {signal_type.name} rejected by entry filters"
                             )
                             session_state.breakout_attempted = True
@@ -500,11 +619,14 @@ class ORBAdvancedStrategy:
                         continue
 
                     # ── No breakout this bar: track for FVG detection ────────
-                    session_state.last_bar_high = bar_high
-                    session_state.last_bar_low  = bar_low
+                    session_state.last_bar_high  = bar_high
+                    session_state.last_bar_low   = bar_low
+                    session_state.last_bar_close = Decimal(str(event.data.close)) / divisor
 
-                # ── Verificación de retest ───────────────────────────────────
-                if session_state.retest_mode and not session_state.breakout_attempted:
+                # ── Verificación de retest (solo sin S1; S1 se maneja arriba) ──
+                if self._s1_resolution_active:
+                    pass  # retest se evalúa en barras S1 (handler arriba)
+                elif session_state.retest_mode and not session_state.breakout_attempted:
                     if event.timeframe == self.breakout_timeframe:
                         retest_result = self.entry_calculator.on_bar(event, session_state)
                         if retest_result is not None:
@@ -515,13 +637,19 @@ class ORBAdvancedStrategy:
                             session_state.breakout_attempted = True
                             session_state.retest_mode        = False
 
+                            # Todos los modos retest usan LIMIT order
                             se = self._build_signal(
                                 event, session_state, signal_type, session_name,
                                 bar_high, bar_low, modules, current_datetime,
                                 entry_override=entry_price,
+                                order_type=OrderType.LIMIT,
                             )
                             if se:
                                 signal_events.append(se)
+                            else:
+                                # LIMIT no enviada → reintentar en próxima barra
+                                session_state.breakout_attempted = False
+                                session_state.retest_mode = True
 
         # ── Verificación de fin de sesiones ─────────────────────────────────
         if not self._session_complete_logged:
@@ -535,7 +663,7 @@ class ORBAdvancedStrategy:
                 self._session_complete_logged = True
                 enabled = [sn for sn, sc in self.sessions_config.items() if sc["enabled"]]
                 self._log(
-                    f"[SYS] [{_fmt_time(current_datetime)}] [---]: "
+                    f"[SYS] [{fmt_time(current_datetime)}] [---]: "
                     f"All symbols completed for {'/'.join(enabled)} session(s). "
                     f"Waiting for next session/day..."
                 )
@@ -557,13 +685,19 @@ class ORBAdvancedStrategy:
         modules: Modules,
         current_datetime: datetime,
         entry_override: Optional[Decimal] = None,
+        order_type: OrderType = OrderType.MARKET,
     ) -> Optional[SignalEvent]:
         """
         Construye un SignalEvent con SL y TP calculados según los métodos configurados.
         Registra la señal en state.pending_signals para enlazarla con el FillEvent.
-        Si el tp_calculator es TP_Trailing, inicializa el trail_state del símbolo.
+        Si el tp_calculator es TP_Trailing/TP_Asymmetric, inicializa el trail_state.
+
+        Parámetros
+        ----------
+        order_type : OrderType
+            MARKET para entrada inmediata, LIMIT para VolumeRetest.
         """
-        symbol = _clean_symbol(event.symbol)
+        symbol = clean_symbol(event.symbol)
 
         entry_price = (
             entry_override
@@ -588,7 +722,7 @@ class ORBAdvancedStrategy:
             time_generated=current_datetime,
             strategy_id=self.strategy_id,
             signal_type=signal_type,
-            order_type=OrderType.MARKET,
+            order_type=order_type,
             order_price=entry_price,
             sl=sl_price,
             tp=tp_price,
@@ -596,7 +730,7 @@ class ORBAdvancedStrategy:
 
         self.state.pending_signals = [
             s for s in self.state.pending_signals
-            if _clean_symbol(s["symbol"]) != symbol
+            if clean_symbol(s["symbol"]) != symbol
         ]
         self.state.pending_signals.append({
             "symbol":       event.symbol,
@@ -608,8 +742,8 @@ class ORBAdvancedStrategy:
         })
         self.state.current_session_for_signal[symbol] = session_name
 
-        # Si es trailing, inicializar el estado de trail
-        if isinstance(self.tp_calculator, TP_Trailing):
+        # Si es trailing/asymmetric, inicializar el estado de trail
+        if isinstance(self.tp_calculator, (TP_Trailing, TP_Asymmetric)):
             self.state.trail_state[symbol] = self.tp_calculator.init_trail_state(
                 entry=entry_price,
                 initial_sl=sl_price,
