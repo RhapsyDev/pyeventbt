@@ -333,11 +333,16 @@ Las estrategias desarrolladas o en proceso de desarrollo se encuentran documenta
 
 ### 5.1 Listado de Estrategias
 
-1.  **Backtest de combinación única**: `python impl/strategies/orb_advanced/main.py --mode BACKTEST --start-date 2026-06-01 --end-date 2026-07-01 --entry BREAKOUT --sl OPPOSITE_RANGE --tp FIXED_1R`
-2.  **Backtest de campaña completa**: Edita y ejecuta `python impl/backtest/run_backtest.py`
-3.  **Análisis de resultados**: Los logs y estadísticas se guardan en `impl/backtest/results/`.
-4.  **Live Trading**: `python impl/strategies/orb_advanced/main.py --mode LIVE`
-- Todas las estrategias están ubicadas en la carpeta `impl/strategies/`. Debes consultar el `readme.md` de cada estrategia para entender su funcionamiento en `impl/docs/strategies/<strategy_name>`.
+1.  **Descarga de datos (data_downloader.py)**:
+    - `python impl/backtest/data_downloader.py --symbol XAUUSD --start 2026-07-01 --end 2026-07-31 --tf 1m`
+    - `--tf 1s` para velas de 1 segundo, `--tf 1m` para 1 minuto. Descarga incremental: solo rangos faltantes.
+    - Archivos: `{symbol}_{timeframe}.csv` (ej. `XAUUSD_1s.csv`, `XAUUSD_1m.csv`)
+2.  **Backtest de combinación única**: `python impl/strategies/orb_advanced/main.py --mode BACKTEST --start-date 2026-07-01 --end-date 2026-07-10 --entry BREAKOUT --sl OPPOSITE_RANGE --tp FIXED --rr 1.0`
+    - `--s1` para resolución de 1 segundo. `--force-download` para re-descargar datos.
+3.  **Backtest de campaña completa**: Edita `FROM_DATE`, `TO_DATE`, `TIMEFRAME` y listas en `impl/backtest/run_backtest.py`, luego ejecútalo.
+4.  **Análisis de resultados**: Los logs y estadísticas se guardan en `impl/backtest/results/`.
+5.  **Live Trading**: `python impl/strategies/orb_advanced/main.py --mode LIVE`
+- Todas las estrategias están ubicadas en la carpeta `impl/strategies/`. Consulta el `readme.md` de cada estrategia en `impl/docs/strategies/<strategy_name>`.
 
 ---
 
@@ -405,6 +410,7 @@ En sesiones posteriores, ir directo a la implementación.
 | Fecha | Fase | Tarea realizada |
 |---|---|---|
 | 2026-06-29 | Fase 0 | Setup completo: entorno virtual, dependencias, conexión MT5 Demo (VantageMarkets-Demo) validada. Creación de este archivo de contexto centralizado. |
+| 2026-07-12 | Fase 1 | Refactor completo de data_downloader.py: descarga incremental inteligente, multi-resolución (1s/1m), archivos separados por timeframe (`{symbol}_{tf}.csv`), sin velas falsas post-cierre. Framework parcheado en csv_data_connector.py para leer archivos con sufijo de timeframe. README actualizado con ejemplos de uso en español. |
 
 ---
 

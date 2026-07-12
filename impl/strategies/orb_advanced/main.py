@@ -44,6 +44,7 @@ from pyeventbt.utils.utils import TerminalColors
 from impl.strategies.orb_advanced import config
 from impl.strategies.orb_advanced.patches import (
     apply_s1_patch,
+    apply_filename_patch,
     apply_symbol_info_patch,
     apply_commission_patch,
     apply_live_patches,
@@ -108,8 +109,11 @@ def parse_args():
                         help="Force re-download of historical data even if CSV exists.")
     parser.add_argument("--trailing-atr", type=float,
                         help="ATR multiplier for trailing stop. Defaults to config.TRAILING_ATR_MULTIPLIER.")
-    parser.add_argument("--s1", action="store_true",
-                        help="Use 1-second breakout bars (requires S1 data). Overrides config.USE_S1.")
+    tf_group = parser.add_mutually_exclusive_group()
+    tf_group.add_argument("--1m", action="store_true", dest="use_1m",
+                          help="Use 1-minute bars (default).")
+    tf_group.add_argument("--1s", action="store_true", dest="use_1s",
+                          help="Use 1-second bars (requires S1 data).")
     return parser.parse_args()
 
 
@@ -192,7 +196,7 @@ def main():
         config.SYMBOLS = [s.strip() for s in args.symbols.split(",") if s.strip()]
 
     # Parsear fechas si vienen por CLI
-    if args.s1:
+    if args.use_1s:
         config.USE_S1 = True
 
     if args.start_date:
@@ -273,11 +277,12 @@ def main():
     # =========================================================================
     # Configuración de Patches (Monkey-patching al framework)
     # =========================================================================
+    if config.MODE == "BACKTEST":
+        apply_filename_patch(use_s1=config.USE_S1)
+        apply_symbol_info_patch()
+    
     if config.USE_S1:
         apply_s1_patch()
-    
-    if config.MODE == "BACKTEST":
-        apply_symbol_info_patch()
     
     apply_commission_patch(config.BROKER)
     apply_close_partial_patch()
@@ -379,7 +384,44 @@ def main():
                 end_date=config.DATA_TO,
                 csv_dir=DATA_DIR,
                 force=True,
+                timeframe="1s" if config.USE_S1 else "1m",
             )
+
+        # Pre‑validation: check CSV covers the requested backtest range
+        from datetime import timezone
+        from impl.backtest.data_downloader import _check_local_data, _normalize_symbol
+        _tf_suffix = "1s" if config.USE_S1 else "1m"
+        for sym in config.STRATEGY_SYMBOLS:
+            _clean = _normalize_symbol(sym)
+            _csv = os.path.join(DATA_DIR, f"{_clean}_{_tf_suffix}.csv")
+            _min_d, _max_d = _check_local_data(_csv)
+            if _min_d is None or _max_d is None:
+                logger.error(
+                    f"[SYS] [{sym}] CSV not found or empty: {_csv}. "
+                    f"Download it first:\n"
+                    f"  python data_downloader.py --symbol {sym} --start {config.BT_FROM.strftime('%Y-%m-%d')} "
+                    f"--end {config.BT_TO.strftime('%Y-%m-%d')} --tf {_tf_suffix}"
+                )
+                sys.exit(1)
+            print(f"DEBUG: config.BT_FROM={config.BT_FROM} ({type(config.BT_FROM)}), _min_d={_min_d} ({type(_min_d)})")
+            print(f"DEBUG: config.BT_TO={config.BT_TO} ({type(config.BT_TO)}), _max_d={_max_d} ({type(_max_d)})")
+            print(f"DEBUG: config.BT_FROM.tz={config.BT_FROM.tzinfo}, _min_d.tz={_min_d.tzinfo}")
+            print(f"DEBUG: config.BT_TO.tz={config.BT_TO.tzinfo}, _max_d.tz={_max_d.tzinfo}")
+
+            bt_from_utc = config.BT_FROM.replace(tzinfo=timezone.utc)
+            bt_to_utc = config.BT_TO.replace(hour=23, minute=59, second=59, microsecond=999999).replace(tzinfo=timezone.utc)
+
+            print(f"DEBUG: bt_from_utc={bt_from_utc}, bt_to_utc={bt_to_utc}")
+
+            if bt_from_utc < _min_d or bt_to_utc > _max_d:
+                logger.error(
+                    f"[SYS] [{sym}] Backtest range {config.BT_FROM.date()} to {config.BT_TO.date()} "
+                    f"not fully covered by CSV ({_min_d.date()} to {_max_d.date()}). "
+                    f"Download the required range first:\n"
+                    f"  python data_downloader.py --symbol {sym} --start {config.BT_FROM.strftime('%Y-%m-%d')} "
+                    f"--end {config.BT_TO.strftime('%Y-%m-%d')} --tf {_tf_suffix}"
+                )
+                sys.exit(1)
 
         results = s.backtest(
             strategy_id=config.STRATEGY_ID,

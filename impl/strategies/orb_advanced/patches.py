@@ -128,6 +128,39 @@ def apply_live_patches(state):
 
 
 # =============================================================================
+# Filename Patch — Cambia {symbol}.csv a {symbol}_{suffix}.csv
+# =============================================================================
+
+def apply_filename_patch(use_s1: bool = False):
+    """
+    Parchea el CSVDataProvider para que:
+      - Lea {symbol}_{base_timeframe}.csv en lugar de {symbol}.csv
+      - Si use_s1=True, cambia every="1m" por every=self.base_timeframe
+    Se aplica siempre en BACKTEST.
+    """
+    import inspect
+    import textwrap
+    from pyeventbt.data_provider.connectors.csv_data_connector import CSVDataProvider
+
+    src = textwrap.dedent(inspect.getsource(CSVDataProvider._open_convert_csv_files))
+    src_modified = src.replace(
+        'f"{symbol}.csv"',
+        'f"{symbol}_" + self.base_timeframe.replace("min", "m") + ".csv"',
+    )
+    if use_s1:
+        src_modified = src_modified.replace(
+            'every="1m"',
+            "every=self._timeframe_to_duration(self.base_timeframe)",
+        )
+
+    csv_mod = inspect.getmodule(CSVDataProvider)
+    csv_globals = dict(csv_mod.__dict__)
+    compiled = compile(src_modified, "<patched_open_convert_csv_files>", "exec")
+    exec(compiled, csv_globals)
+    CSVDataProvider._open_convert_csv_files = csv_globals["_open_convert_csv_files"]
+
+
+# =============================================================================
 # S1 Patch — Habilita resolución de 1 segundo en el framework
 # =============================================================================
 
@@ -141,10 +174,8 @@ def apply_s1_patch():
       3. Parchea __lt__ / __gt__ para comparar correctamente '1s' con otros TFs
       4. Parchea CSVDataProvider._timeframe_to_duration() para sufijo 's'
       5. Parchea CSVDataProvider._parse_timeframe_to_minutes() para sufijo 's'
-      6. Sustituye el resample duro '1m' por self.base_timeframe en _open_convert_csv_files
+      (el cambio de every="1m" y filename se maneja en apply_filename_patch)
     """
-    import inspect
-    import textwrap
     from datetime import timedelta
     from functools import lru_cache
 
@@ -218,24 +249,9 @@ def apply_s1_patch():
         return _orig_ptm(self, tf)
     CSVDataProvider._parse_timeframe_to_minutes = _patched_ptm
 
-    # ── 6. Sustituir every="1m" duro por self.base_timeframe ─────────────
-    # Se reemplaza el método completo porque la línea ofensiva está
-    # encapsulada dentro del método _open_convert_csv_files.
-    src = textwrap.dedent(inspect.getsource(CSVDataProvider._open_convert_csv_files))
-    src_modified = src.replace('every="1m"', 'every=self._timeframe_to_duration(self.base_timeframe)')
+    # ── 6. every="1m" se cambia en apply_filename_patch(use_s1=True) ─────
 
-    # Compilar con los globales del módulo csv_data_connector
-    csv_mod = inspect.getmodule(CSVDataProvider)
-    csv_globals = dict(csv_mod.__dict__)
-    # Añadir self como placeholder (se inyecta en tiempo de llamada)
-    compiled = compile(src_modified, "<patched_open_convert_csv_files>", "exec")
-    exec(compiled, csv_globals)
-    # Extraer la función parcheada (debe haberse creado con el mismo nombre)
-    CSVDataProvider._open_convert_csv_files = csv_globals["_open_convert_csv_files"]
-
-    # También hay `every="1m"` en el código de ejemplo? No, solo está en _open_convert_csv_files.
-    # Pero advertencia: el source puede tener `"1m"` en otros contextos. Verificar.
-    # Hacemos una comprobación de que el parche funcionó.
+    # Hacemos una comprobación de que los parches funcionaron.
     test_tf = CSVDataProvider._timeframe_to_duration
     assert test_tf(None, "1s") == "1s", "S1 patch: _timeframe_to_duration('1s') failed"
     assert test_tf(None, "1min") == "1m", "S1 patch: _timeframe_to_duration('1min') failed"

@@ -84,7 +84,7 @@ UTC_OFFSET_HOURS = 3  # Vantage UTC+3
 # =============================================================================
 # Gestión de riesgo y capital
 # =============================================================================
-RISK_PCT        = 1.0                        # Riesgo total en % de la cuenta
+RISK_PCT        = 2.0                        # Riesgo total en % de la cuenta
 RR_RATIO        = 1.0                        # R:R fijo (para TP_FIXED_1R / TP_FIXED_1_5R)
 
 # =============================================================================

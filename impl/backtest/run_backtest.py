@@ -7,20 +7,22 @@ Reporte con abreviaciones, fechas y leyenda.
 # =============================================================================
 # CONFIGURACIÓN DEL TEST
 # =============================================================================
-FROM_DATE = "2026-01-01"
-TO_DATE   = "2026-07-11"
+FROM_DATE = "2026-06-01"
+TO_DATE   = "2026-06-02"
 STRATEGY_PATH = "impl/strategies/orb_advanced/main.py"
 REPORT_NAME = "orb_advanced_report"
+TIMEFRAME = "1s"
 
-SYMBOLS = ["XAUUSD", "NAS100"]
+SYMBOLS = ["NAS100"]
 
-ENTRIES = ["BREAKOUT", "RETEST_ORB", "BREAKOUT_CONFIRMED", "FVG_RETEST"]
-SLS    = ["OPPOSITE_RANGE", "MID_RANGE"]
+ENTRIES = ["BREAKOUT", "RETEST_ORB"]
+SLS    = ["OPPOSITE_RANGE", "CANDLE_ATR"]
 TPS    = [
     {"tp": "FIXED",   "rr": 1.0},
     {"tp": "FIXED",   "rr": 1.5},
+    {"tp": "TRAILING", "trailing_atr": 1.0},
     {"tp": "TRAILING", "trailing_atr": 1.5},
-    {"tp": "TRAILING", "trailing_atr": 2.0},
+    {"tp": "ASYMMETRIC"},
 ]
 
 COMBINATIONS = []
@@ -52,12 +54,14 @@ BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 VENV_PYTHON = os.path.join(BASE, "venv", "Scripts", "python.exe")
 sys.path.insert(0, BASE)
 
+from impl.strategies.orb_advanced import config # Importar config
+
 from impl.backtest.data_downloader import ensure_backtest_data_for_symbols
 
 HISTORICAL_DIR = os.path.join(BASE, "impl", "backtest", "historical_data")
 
 
-def download_all_data():
+def download_all_data(timeframe: str = TIMEFRAME):
     """Descarga datos de todos los símbolos de todas las combinaciones."""
     all_symbols = set()
     for combo in COMBINATIONS:
@@ -65,13 +69,14 @@ def download_all_data():
             all_symbols.add(sym)
     start = datetime.strptime(FROM_DATE, "%Y-%m-%d")
     end   = datetime.strptime(TO_DATE,   "%Y-%m-%d")
-    print(f"  Descargando datos: {len(all_symbols)} simbolos, {FROM_DATE} -> {TO_DATE}")
+    print(f"  Descargando datos: {len(all_symbols)} simbolos, {FROM_DATE} -> {TO_DATE}, tf={timeframe}")
     ensure_backtest_data_for_symbols(
         symbols=list(all_symbols),
         start_date=start,
         end_date=end,
         csv_dir=HISTORICAL_DIR,
         force=True,
+        timeframe=timeframe,
     )
     print()
 
@@ -104,7 +109,13 @@ _SHORT = {
 def label_from_combo(combo: dict) -> str:
     """Genera etiqueta = nombre del archivo JSON que main.py escribe."""
     sym = combo["symbols"][0]
-    tp_str = f"FIXED_{combo['rr']}R" if combo["tp"] == "FIXED" else f"TRAILING_{combo.get('trailing_atr',1.5)}xATR"
+    tp_str = ""
+    if combo["tp"] == "FIXED":
+        tp_str = f"FIXED_{combo['rr']}R"
+    elif combo["tp"] == "TRAILING":
+        tp_str = f"TRAILING_{combo.get('trailing_atr',1.5)}xATR"
+    elif combo["tp"] == "ASYMMETRIC":
+        tp_str = f"ASYM_{config.ASYMMETRIC_PARTIAL_R}R_TR{config.ASYMMETRIC_TRAIL_ATR}x" # Usar valores de config.py
     return f"{sym}_{combo['entry']}_{combo['sl']}_{tp_str}"
 
 
@@ -186,6 +197,8 @@ def format_summary(results: list) -> str:
         elif tp_str == "TRAILING":
             atr = r.get("trailing_atr", 1.5)
             tp_str = f"TR_{atr}x"
+        elif tp_str == "ASYMMETRIC":
+            tp_str = f"ASYM_{config.ASYMMETRIC_PARTIAL_R}R_TR{config.ASYMMETRIC_TRAIL_ATR}x" # Usar valores de config.py
         return f"{r['symbols'][0]}_{_SHORT.get(r.get('entry','?'),'?')}_{_SHORT.get(r.get('sl','?'),'?')}_{tp_str}"
 
     return "\n".join([
@@ -217,7 +230,7 @@ def main():
         print(f"{'='*70}")
 
         cmd = [VENV_PYTHON, STRATEGY_PATH, "--mode", "BACKTEST",
-               "--start-date", FROM_DATE, "--end-date", TO_DATE]
+               "--start-date", FROM_DATE, "--end-date", TO_DATE, "--1s"]
 
         if "symbols" in combo and combo["symbols"]:
             cmd.extend(["--symbols", ",".join(combo["symbols"])])

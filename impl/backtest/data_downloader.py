@@ -1,25 +1,24 @@
 """
-data_downloader.py — Descarga automática de datos OHLC para backtesting
-=======================================================================
+data_downloader.py — Intelligent incremental data downloader with multi-resolution support
+========================================================================================
 
-Cuando una estrategia define símbolos y fechas, descarga los CSVs
-automáticamente desde Dukascopy (vía dukascopy-python) si no existen.
+Downloads tick data from Dukascopy, resamples to OHLC at configurable timeframes,
+and stores incrementally. Supports smart updates: only downloads missing date ranges.
 
-Almacenamiento plano (sin subdirectorios):
+Storage layout:
 
     historical_data/
-    ├── XAUUSD.csv
-    ├── BTCUSD.csv
-    └── SP500.csv
+    ├── XAUUSD_1s.csv
+    ├── XAUUSD_1m.csv
+    ├── NAS100_1s.csv
+    └── ...
 
-Cada archivo se sobreescribe con el rango solicitado. El CSVDataProvider
-de PyEventBT lee directamente de ``historical_data/{symbol}.csv``.
-
-TODOS los timestamps se almacenan en UTC.
+All timestamps are stored in UTC.
 """
 
 import os
-import shutil
+import argparse
+import math
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
@@ -95,7 +94,6 @@ from dukascopy_python.instruments import (
     INSTRUMENT_IDX_ASIA_E_N225JAP,
     INSTRUMENT_IDX_ASIA_E_H_KONG,
     INSTRUMENT_IDX_ASIA_E_XJO_ASX,
-    INSTRUMENT_CMD_AGRICULTURAL_SOYBEAN_CMD_USX,
     INSTRUMENT_VCCY_BTC_USD,
     INSTRUMENT_VCCY_ETH_USD,
     INSTRUMENT_VCCY_LTC_USD,
@@ -106,7 +104,7 @@ from dukascopy_python.instruments import (
 
 
 # =============================================================================
-# Mapeo símbolo -> instrumento Dukascopy
+# Symbol -> Dukascopy instrument mapping
 # =============================================================================
 
 SYMBOL_MAP = {
@@ -192,15 +190,15 @@ SYMBOL_MAP = {
 
 
 def _normalize_symbol(symbol: str) -> str:
-    """Elimina sufijos de broker (+, ., m) para buscar en el mapa."""
+    """Strip broker suffixes (+, ., m, .crp) to find the canonical name."""
     for suffix in ["+", ".", "m", ".crp"]:
         if symbol.endswith(suffix):
-            return symbol[:-len(suffix)]
+            return symbol[: -len(suffix)]
     return symbol
 
 
 def get_dukascopy_instrument(symbol: str):
-    """Busca el instrumento de Dukascopy para el símbolo dado."""
+    """Resolve a symbol string to a Dukascopy instrument constant."""
     clean = _normalize_symbol(symbol)
     instr = SYMBOL_MAP.get(clean)
     if instr is not None:
@@ -209,40 +207,53 @@ def get_dukascopy_instrument(symbol: str):
         if clean.startswith(key) or key.startswith(clean):
             return val
     raise ValueError(
-        f"No hay mapping Dukascopy para '{symbol}' (limpio: '{clean}'). "
-        f"Símbolos disponibles: {list(SYMBOL_MAP.keys())}"
+        f"No Dukascopy mapping for '{symbol}' (clean: '{clean}'). "
+        f"Available symbols: {list(SYMBOL_MAP.keys())}"
     )
 
 
 # =============================================================================
-# Determinación de decimales según el precio
+# Timeframe helpers
 # =============================================================================
 
-def _price_format(sample_price: float) -> str:
-    if sample_price >= 1000:   return "{:.2f}"
-    elif sample_price >= 100:  return "{:.3f}"
-    elif sample_price >= 10:   return "{:.4f}"
-    elif sample_price >= 1:    return "{:.5f}"
-    else:                      return "{:.5f}"
+def _parse_timedelta(tf: str) -> timedelta:
+    """Convert a timeframe string like '1s', '1m', '5m' to a timedelta."""
+    unit = tf[-1]
+    qty = int(tf[:-1])
+    if unit == "s":
+        return timedelta(seconds=qty)
+    elif unit == "m":
+        return timedelta(minutes=qty)
+    elif unit == "h":
+        return timedelta(hours=qty)
+    elif unit == "d":
+        return timedelta(days=qty)
+    raise ValueError(f"Unknown timeframe unit '{unit}' in '{tf}'")
+
+
+def _timeframe_to_seconds(tf: str) -> int:
+    """Convert a timeframe string to total seconds."""
+    return int(_parse_timedelta(tf).total_seconds())
 
 
 # =============================================================================
-# Descarga desde Dukascopy
+# Core download + resample
 # =============================================================================
 
-def _download_dukascopy(
+def _download_and_resample(
     symbol: str,
     start_date: datetime,
     end_date: datetime,
-    output_path: str,
-) -> None:
+    timeframe: str,
+) -> pl.DataFrame:
     """
-    Descarga ticks desde Dukascopy, re-muestrea a OHLC de 1 segundo con Polars
-    y guarda en output_path con el formato exacto que espera PyEventBT:
+    Download ticks from Dukascopy and resample to OHLC at the given timeframe.
 
-        YYYY.MM.DD,HH:MM:SS,O,H,L,C,V,V,0
-
-    Los gaps (segundos sin ticks) se rellenan con forward-fill del último close.
+    Returns
+    -------
+    DataFrame
+        Columns: [timestamp, open, high, low, close, volume]
+        Only rows with actual tick activity (volume > 0) are kept.
     """
     clean = _normalize_symbol(symbol)
     instrument = get_dukascopy_instrument(symbol)
@@ -251,8 +262,6 @@ def _download_dukascopy(
         start_date = start_date.replace(tzinfo=timezone.utc)
     if end_date.tzinfo is None:
         end_date = end_date.replace(tzinfo=timezone.utc)
-
-    print(f"[DATA] Descargando {clean} ticks desde {start_date.date()} hasta {end_date.date()} (vía Dukascopy)...")
 
     try:
         df = duka.fetch(
@@ -264,32 +273,30 @@ def _download_dukascopy(
             debug=False,
         )
     except Exception as e:
-        raise RuntimeError(f"Error descargando {symbol}: {e}") from e
+        raise RuntimeError(f"Error downloading {symbol}: {e}") from e
 
     if df is None or df.empty:
-        raise RuntimeError(f"No se obtuvieron datos para {symbol}")
+        raise RuntimeError(f"No data received for {symbol}")
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    # ── Convertir a Polars ──────────────────────────────────────────────
+    # Convert to Polars and ensure UTC timezone
     ticks = pl.from_pandas(df.reset_index()).with_columns(
         pl.col("timestamp").cast(pl.Datetime),
     )
+    if ticks.schema["timestamp"].time_zone is None:
+        ticks = ticks.with_columns(pl.col("timestamp").dt.replace_time_zone("UTC"))
 
-    # ── Resample a 1 segundo ────────────────────────────────────────────
-    # Escalar volumen: Dukascopy da bidVolume en lots decimales (ej. 0.00012)
-    # Lo multiplicamos por 1e8 para obtener enteros significativos
+    # Volume scaling factor
     _sample_vol = float(ticks.select(pl.col("bidVolume").first()).item() or 0)
-    import math
     if _sample_vol > 0:
         _digits = max(0, 4 - int(math.log10(_sample_vol)))
-        _vol_scale = 10 ** _digits
+        _vol_scale = 10**_digits
     else:
         _vol_scale = 1
 
-    ohlc_1s = ticks.group_by_dynamic(
+    # Resample to OHLC at the requested timeframe
+    ohlc = ticks.group_by_dynamic(
         index_column="timestamp",
-        every="1s",
+        every=timeframe,
         closed="left",
         include_boundaries=False,
     ).agg(
@@ -301,99 +308,185 @@ def _download_dukascopy(
         pl.len().alias("tick_count"),
     )
 
-    # ── Rellenar gaps ───────────────────────────────────────────────────
+    # Fill gaps with forward-fill
+    step_secs = _timeframe_to_seconds(timeframe)
     start_ts = start_date.replace(microsecond=0)
     end_ts = end_date.replace(microsecond=0)
-    n_seconds = int((end_ts - start_ts).total_seconds())
+    n_steps = int((end_ts - start_ts).total_seconds() // step_secs)
 
-    full_range = pl.DataFrame({
-        "timestamp": [
-            start_ts + timedelta(seconds=s)
-            for s in range(n_seconds)
-        ],
-    }).with_columns(pl.col("timestamp").cast(pl.Datetime))
+    full_ts_list = [start_ts + timedelta(seconds=s * step_secs) for s in range(n_steps)]
+    full_range = pl.DataFrame({"timestamp": pl.Series("timestamp", full_ts_list).cast(pl.Datetime)})
+    if full_range.schema["timestamp"].time_zone is None:
+        full_range = full_range.with_columns(pl.col("timestamp").dt.replace_time_zone("UTC"))
 
-    ohlc_full = full_range.join(ohlc_1s, on="timestamp", how="left").sort("timestamp")
-
-    # Forward-fill OHLC desde el primer tick conocido
-    ohlc_full = ohlc_full.with_columns(
-        pl.col("open", "high", "low", "close").forward_fill(),
-    )
-
-    # Rellenar filas antes del primer tick (no hay datos previos)
-    # Usamos el primer valor no-nulo como relleno hacia atrás
-    ohlc_full = ohlc_full.with_columns(
-        pl.col("open", "high", "low", "close").backward_fill(),
-    )
-
-    # Volumen = 0 donde no hubo ticks
+    ohlc_full = full_range.join(ohlc, on="timestamp", how="left").sort("timestamp")
     ohlc_full = ohlc_full.with_columns(
         pl.col("volume").fill_null(0),
         pl.col("tick_count").fill_null(0),
     )
 
-    # ── Formato de salida ───────────────────────────────────────────────
-    sample_price = float(ticks.select(pl.col("bidPrice").median()).item())
-    fmt = _price_format(sample_price)
+    # Drop rows with no trading activity (market closed / no ticks)
+    ohlc_full = ohlc_full.filter(
+        pl.col("volume") > 0
+    )
 
-    csv_lines = []
-    for row in ohlc_full.iter_rows(named=True):
-        ts = row["timestamp"]
-        if ts is None:
-            continue
-        o = fmt.format(row["open"] or 0.0)
-        h = fmt.format(row["high"] or 0.0)
-        l = fmt.format(row["low"] or 0.0)
-        c = fmt.format(row["close"] or 0.0)
-        v = int(row["volume"] or 0)
-        csv_lines.append(
-            f"{ts.strftime('%Y.%m.%d')},{ts.strftime('%H:%M:%S')},{o},{h},{l},{c},{v},{v},0"
+    result = ohlc_full.select(["timestamp", "open", "high", "low", "close", "volume"])
+    return result
+
+
+# =============================================================================
+# CSV I/O helpers (read/write the PyEventBT format)
+# =============================================================================
+
+CSV_COLUMNS = ["date_str", "time_str", "open", "high", "low", "close", "volume", "volume_dup", "zero_flag"]
+
+
+def _write_csv(df: pl.DataFrame, output_path: str):
+    """Write a DataFrame to the PyEventBT CSV format (no header).
+
+    Preserves full float precision from Dukascopy — no rounding or truncation.
+    Uses Polars' native CSV writer (Rust engine) — no Python loops,
+    no string list in Python memory. Memory is O(n) in Arrow, not O(2n).
+    """
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    if len(df) == 0:
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write("")
+        return
+
+    out = df.with_columns(
+        pl.col("timestamp").dt.strftime("%Y.%m.%d").alias("__date"),
+        pl.col("timestamp").dt.strftime("%H:%M:%S").alias("__time"),
+        pl.col("volume").fill_null(0).cast(pl.Int64).alias("__vol"),
+        pl.col("volume").fill_null(0).cast(pl.Int64).alias("__vol2"),
+        pl.lit(0).alias("__zero"),
+    ).select(
+        "__date", "__time",
+        "open", "high", "low", "close",
+        "__vol", "__vol2", "__zero",
+    )
+
+    out.write_csv(output_path, include_header=False)
+
+
+def _read_csv(csv_path: str) -> Optional[pl.DataFrame]:
+    """
+    Read a CSV written by this module back into a DataFrame.
+
+    Returns None if the file does not exist or cannot be parsed.
+    """
+    if not os.path.exists(csv_path):
+        return None
+    try:
+        df = pl.read_csv(
+            csv_path,
+            has_header=False,
+            new_columns=CSV_COLUMNS,
+            schema_overrides={"date_str": pl.Utf8, "time_str": pl.Utf8},
+            try_parse_dates=True,
         )
+        return (
+            df.with_columns(
+                (pl.col("date_str") + " " + pl.col("time_str"))
+                .str.strptime(pl.Datetime, "%Y.%m.%d %H:%M:%S")
+                .alias("timestamp"),
+                pl.col("open").cast(pl.Float64),
+                pl.col("high").cast(pl.Float64),
+                pl.col("low").cast(pl.Float64),
+                pl.col("close").cast(pl.Float64),
+                pl.col("volume").cast(pl.Int64),
+            )
+            .with_columns(
+                pl.col("timestamp").cast(pl.Datetime),  # robust fallback if already parsed
+            )
+            .with_columns(pl.col("timestamp").dt.replace_time_zone("UTC"))
+            .select(["timestamp", "open", "high", "low", "close", "volume"])
+            .sort("timestamp")
+        )
+    except Exception as e:
+        print(f"[DATA] WARNING — Could not read {csv_path}: {e}")
+        return None
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(csv_lines))
-        f.write("\n")
 
-    n_rows = len(csv_lines)
-    size_mb = os.path.getsize(output_path) / (1024 * 1024)
-    print(f"[DATA] OK: {output_path} ({n_rows:,} filas, {size_mb:.1f} MB) - UTC (1s OHLC desde ticks)")
+def _check_local_data(csv_path: str) -> tuple[Optional[datetime], Optional[datetime]]:
+    """
+    Read min/max timestamps from an existing CSV using Polars Lazy API.
+
+    Returns (min_ts, max_ts) from the actual data, without applying any
+    day-boundary validation (markets close at different times).
+    """
+    if not os.path.exists(csv_path):
+        return None, None
+    try:
+        q = (
+            pl.scan_csv(
+                csv_path,
+                has_header=False,
+                new_columns=CSV_COLUMNS,
+                schema_overrides={"date_str": pl.Utf8, "time_str": pl.Utf8},
+            )
+            .with_columns(
+                (pl.col("date_str") + " " + pl.col("time_str"))
+                .str.strptime(pl.Datetime, "%Y.%m.%d %H:%M:%S")
+                .dt.replace_time_zone("UTC")
+                .alias("ts"),
+            )
+            .select([
+                pl.col("ts").min().alias("min_ts"),
+                pl.col("ts").max().alias("max_ts"),
+            ])
+        )
+        row = q.collect().row(0)
+        return row[0], row[1]
+    except Exception as e:
+        print(f"[DATA] WARNING — Could not read range from {csv_path}: {e}")
+        return None, None
 
 
 # =============================================================================
-# Función principal
+# Main public functions
 # =============================================================================
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_CSV_DIR = os.path.join(_SCRIPT_DIR, "historical_data")
+
 
 def ensure_backtest_data(
     symbol: str,
     start_date: datetime,
     end_date: datetime,
-    csv_dir: str = "historical_data",
+    csv_dir: str = "",
     force: bool = False,
+    timeframe: str = "1s",
 ) -> str:
     """
-    Asegura que existan datos OHLC de 1 segundo para el símbolo solicitado.
+    Smart incremental downloader for a single symbol at a given timeframe.
 
-    Descarga ticks desde Dukascopy, los re-muestrea a OHLC de 1 segundo
-    usando Polars, y guarda como ``{csv_dir}/{symbol}.csv``.
-    Si ya existe y ``force=False``, lo omite.
+    - Skips if the requested range is already fully covered.
+    - Downloads only the missing gaps (past and/or future).
+    - Merges, deduplicates (keeping latest on overlap), sorts, and overwrites.
+    - No day-boundary validation (markets close at different times).
 
     Parameters
     ----------
     symbol : str
-        Símbolo (ej. "XAUUSD", "BTCUSD"). Sufijos de broker se normalizan.
+        Symbol name (e.g. "XAUUSD", "BTCUSD"). Broker suffixes are normalised.
     start_date : datetime
-        Inicio de la descarga (timezone-naive → UTC).
+        Start of the desired range (timezone-naive -> treated as UTC).
     end_date : datetime
-        Fin de la descarga (timezone-naive → UTC).
+        End of the desired range (timezone-naive -> treated as UTC).
     csv_dir : str
-        Directorio donde guardar el CSV (default "historical_data").
+        Directory for CSV files (default "historical_data").
     force : bool
-        Si True, descarga de nuevo aunque ya exista.
+        If True, re-download the full range even if data is already present.
+    timeframe : str
+        OHLC resolution, e.g. "1s" or "1m" (default "1s").
 
     Returns
     -------
     str
-        Ruta absoluta al CSV.
+        Absolute path to the resulting CSV file.
     """
     if start_date.tzinfo is None:
         start_date = start_date.replace(tzinfo=timezone.utc)
@@ -401,13 +494,89 @@ def ensure_backtest_data(
         end_date = end_date.replace(tzinfo=timezone.utc)
 
     clean = _normalize_symbol(symbol)
-    csv_path = os.path.join(csv_dir, f"{clean}.csv")
+    if not csv_dir:
+        csv_dir = _DEFAULT_CSV_DIR
+    csv_path = os.path.join(csv_dir, f"{clean}_{timeframe}.csv")
 
-    if os.path.exists(csv_path) and not force:
-        print(f"[DATA] Ya existe (1s): {csv_path}")
+    if force:
+        print(f"[DATA] {clean} ({timeframe}): Force re-download requested.")
+        df = _download_and_resample(symbol, start_date, end_date, timeframe)
+        _write_csv(df, csv_path)
+        n_rows = len(df)
+        size_mb = os.path.getsize(csv_path) / (1024 * 1024)
+        print(f"[DATA] {clean} ({timeframe}): Done — {csv_path} ({n_rows:,} rows, {size_mb:.1f} MB)")
         return os.path.abspath(csv_path)
 
-    _download_dukascopy(symbol, start_date, end_date, csv_path)
+    # ── Smart incremental logic ──────────────────────────────────────────
+    existing_min, existing_max = _check_local_data(csv_path)
+
+    # No existing file -> full download
+    if existing_min is None or existing_max is None:
+        print(f"[DATA] {clean} ({timeframe}): No existing file. Full download from {start_date.date()} to {end_date.date()}...")
+        df = _download_and_resample(symbol, start_date, end_date, timeframe)
+        _write_csv(df, csv_path)
+        n_rows = len(df)
+        size_mb = os.path.getsize(csv_path) / (1024 * 1024)
+        print(f"[DATA] {clean} ({timeframe}): Done — {csv_path} ({n_rows:,} rows, {size_mb:.1f} MB)")
+        return os.path.abspath(csv_path)
+
+    # Check if requested range is already covered
+    if start_date >= existing_min and end_date <= existing_max:
+        print(f"[DATA] {clean} ({timeframe}): Requested range already exists locally. Skipping download.")
+        return os.path.abspath(csv_path)
+
+    # ── Gap calculation (clean list of (start, end) ranges) ──────────────
+    gaps: list[tuple[datetime, datetime]] = []
+
+    # Case 1: data missing in the past
+    if start_date < existing_min:
+        gaps.append((start_date, existing_min))
+
+    # Case 2: data missing in the future / last day incomplete
+    if end_date > existing_max:
+        gaps.append((existing_max, end_date))
+
+    if not gaps:
+        print(f"[DATA] {clean} ({timeframe}): No gaps to fill.")
+        return os.path.abspath(csv_path)
+
+    # Download each gap range, collecting DataFrames
+    frames: list[pl.DataFrame] = []
+    for gs, ge in gaps:
+        print(f"[DATA] {clean} ({timeframe}): Downloading {gs.date()} to {ge.date()}...")
+        try:
+            frames.append(_download_and_resample(symbol, gs, ge, timeframe))
+        except RuntimeError as e:
+            print(f"[DATA] {clean} ({timeframe}): WARNING — gap download skipped ({e}).")
+
+    if not frames:
+        print(f"[DATA] {clean} ({timeframe}): No gaps to fill.")
+        return os.path.abspath(csv_path)
+
+    # Load existing data
+    existing_df = _read_csv(csv_path)
+    if existing_df is None:
+        print(f"[DATA] {clean} ({timeframe}): WARNING — could not read existing CSV, re-downloading full range.")
+        df = _download_and_resample(symbol, start_date, end_date, timeframe)
+        _write_csv(df, csv_path)
+        n_rows = len(df)
+        size_mb = os.path.getsize(csv_path) / (1024 * 1024)
+        print(f"[DATA] {clean} ({timeframe}): Done — {csv_path} ({n_rows:,} rows, {size_mb:.1f} MB)")
+        return os.path.abspath(csv_path)
+
+    # Merge: existing + new, deduplicate, sort, and strip any null-timestamp rows
+    merged = (
+        pl.concat([existing_df] + frames)
+        .unique(subset=["timestamp"], keep="last")
+        .sort("timestamp")
+        .filter(pl.col("timestamp").is_not_null())
+    )
+
+    _write_csv(merged, csv_path)
+
+    n_rows = len(merged)
+    size_mb = os.path.getsize(csv_path) / (1024 * 1024)
+    print(f"[DATA] {clean} ({timeframe}): Update complete. Total rows: {n_rows:,} ({size_mb:.1f} MB)")
     return os.path.abspath(csv_path)
 
 
@@ -415,46 +584,77 @@ def ensure_backtest_data_for_symbols(
     symbols: list[str],
     start_date: datetime,
     end_date: datetime,
-    csv_dir: str = "historical_data",
+    csv_dir: str = "",
     force: bool = False,
+    timeframe: str = "1s",
 ) -> list[str]:
     """
-    Ejecuta ensure_backtest_data para una lista de símbolos.
+    Run :func:`ensure_backtest_data` for every symbol in *symbols*.
 
-    Parameters
-    ----------
-    symbols : list[str]
-        Lista de símbolos.
-    start_date : datetime
-        Inicio de descarga para todos.
-    end_date : datetime
-        Fin de descarga para todos.
-    csv_dir : str
-        Directorio de salida.
-    force : bool
-        Si True, fuerza redescarga.
-
-    Returns
-    -------
-    list[str]
-        Rutas absolutas a los CSVs.
+    See :func:`ensure_backtest_data` for parameter details.
     """
     results = []
     for sym in symbols:
-        path = ensure_backtest_data(sym, start_date, end_date, csv_dir, force)
+        path = ensure_backtest_data(sym, start_date, end_date, csv_dir, force, timeframe)
         results.append(path)
     return results
 
 
 # =============================================================================
-# Ejemplo de uso
+# CLI entry point
 # =============================================================================
 
 if __name__ == "__main__":
-    SYMBOLS = ["XAUUSD", "SP500"]
-    FROM = datetime(2026, 6, 1)
-    TO = datetime(2026, 6, 30)
+    parser = argparse.ArgumentParser(
+        description="Download OHLC data from Dukascopy with incremental updates."
+    )
+    parser.add_argument(
+        "--symbol",
+        type=str,
+        required=True,
+        help="Symbol to download (e.g. XAUUSD, BTCUSD, SP500)",
+    )
+    parser.add_argument(
+        "--start",
+        type=str,
+        required=True,
+        help="Start date (YYYY-MM-DD)",
+    )
+    parser.add_argument(
+        "--end",
+        type=str,
+        required=True,
+        help="End date (YYYY-MM-DD)",
+    )
+    parser.add_argument(
+        "--tf",
+        type=str,
+        default="1s",
+        choices=["1s", "1m"],
+        help="OHLC timeframe resolution (default: 1s)",
+    )
+    parser.add_argument(
+        "--csv-dir",
+        type=str,
+        default="",
+        help="Directory to store CSV files (default: <script_dir>/historical_data)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-download even if data already exists",
+    )
 
-    paths = ensure_backtest_data_for_symbols(SYMBOLS, FROM, TO)
-    for p in paths:
-        print(f"  Listo: {p}")
+    args = parser.parse_args()
+
+    start = datetime.strptime(args.start, "%Y-%m-%d")
+    end = datetime.strptime(args.end, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+
+    ensure_backtest_data(
+        symbol=args.symbol,
+        start_date=start,
+        end_date=end,
+        csv_dir=args.csv_dir,
+        force=args.force,
+        timeframe=args.tf,
+    )

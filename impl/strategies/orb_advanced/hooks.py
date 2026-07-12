@@ -217,23 +217,28 @@ def make_on_fill_hook(state, strategy_symbols, symbol_risk_pct, broker, sessions
                 return
 
             # Determinar motivo de cierre
-            tp    = pos["tp"]
-            sl    = pos["sl"]
             price = event.price
-            dist_tp = abs(price - tp) if tp > 0 else Decimal("Infinity")
-            dist_sl = abs(price - sl) if sl > 0 else Decimal("Infinity")
             tol = max(price * Decimal("0.0002"), Decimal("0.02"))
-
-            # Si el trailing stop (activo) lo cerró, el trail_level coincide
             ts = state.trail_state.get(event_symbol)
-            if ts and not ts.get("active") and ts.get("trail_level"):
-                reason = "TRAIL"
-            elif dist_tp < dist_sl and dist_tp <= tol:
+
+            # 1) Asymmetric TP parcial (1.5R) — partial_target se acerca al precio
+            if ts and ts.get("partial_target") and abs(price - ts["partial_target"]) <= tol:
                 reason = "TP"
-            elif dist_sl <= dist_tp and dist_sl <= tol:
-                reason = "SL"
+            # 2) Trailing real (el trail_level se movió respecto al SL inicial)
+            elif ts and ts.get("trail_activated") and ts.get("trail_level") and abs(price - ts["trail_level"]) <= tol:
+                reason = "TRAIL"
+            # 3) SL/TP por precio
             else:
-                reason = "EOD"
+                tp    = pos["tp"]
+                sl    = pos["sl"]
+                dist_tp = abs(price - tp) if tp > 0 else Decimal("Infinity")
+                dist_sl = abs(price - sl) if sl > 0 else Decimal("Infinity")
+                if dist_tp < dist_sl and dist_tp <= tol:
+                    reason = "TP"
+                elif dist_sl <= dist_tp and dist_sl <= tol:
+                    reason = "SL"
+                else:
+                    reason = "EOD"
 
             fee   = broker.calc_commission(event_symbol, event.volume, event.price)
             gross = event.gross_profit
